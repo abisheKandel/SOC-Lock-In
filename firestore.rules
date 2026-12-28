@@ -1,0 +1,274 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net: Default-deny everything unless explicitly allowed below
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---------- Reusable Primitives ----------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidTopicId(id) {
+      return id is string && id.size() >= 2 && id.size() <= 80 && id.matches('^[a-z0-9\\-]+$');
+    }
+
+    function isValidDateKey(val) {
+      return val is string && val.size() == 10 && val.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    function isValidTier(val) {
+      return val is int && (val == 1 || val == 2 || val == 3);
+    }
+
+    function isValidConfidence(val) {
+      return val is int && (val == 0 || val == 1 || val == 3 || val == 5);
+    }
+
+    function isValidRating(val) {
+      return val is int && (val == 1 || val == 3 || val == 5);
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // ---------- Validation Blueprints ----------
+    function isValidUserSettings(data, userId) {
+      return data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid
+        && data.activeMode is string && (data.activeMode == 'holiday' || data.activeMode == 'final_year')
+        && isValidTopicId(data.activeTopicId)
+        && data.tier2OverrideAcknowledged is bool
+        && data.starterPackLoaded is bool
+        && data.weeklyDeepDayTarget is int && data.weeklyDeepDayTarget >= 1 && data.weeklyDeepDayTarget <= 7
+        && data.weeklySavedDayTarget is int && data.weeklySavedDayTarget >= 1 && data.weeklySavedDayTarget <= 7
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidScenarioCard(data, userId) {
+      return data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid
+        && isValidTopicId(data.topicId)
+        && isValidTier(data.tier)
+        && data.scenarioFront is string && data.scenarioFront.size() >= 10 && data.scenarioFront.size() <= 900
+        && data.conceptName is string && data.conceptName.size() >= 2 && data.conceptName.size() <= 140
+        && data.plainExplanation is string && data.plainExplanation.size() >= 10 && data.plainExplanation.size() <= 1200
+        && data.interviewAngle is string && data.interviewAngle.size() >= 5 && data.interviewAngle.size() <= 700
+        && data.toolOrCommand is string && data.toolOrCommand.size() >= 2 && data.toolOrCommand.size() <= 300
+        && isValidConfidence(data.confidence)
+        && data.reviewCount is int && data.reviewCount >= 0 && data.reviewCount <= 10000
+        && data.intervalDays is int && data.intervalDays >= 0 && data.intervalDays <= 365
+        && (data.easeFactor is float || data.easeFactor is int) && data.easeFactor >= 1.3 && data.easeFactor <= 3.5
+        && (!('lastReviewedAt' in data) || data.lastReviewedAt is timestamp)
+        && data.nextReviewAt is timestamp
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidReviewLog(data, userId) {
+      return data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid
+        && isValidId(data.cardId)
+        && isValidTopicId(data.topicId)
+        && isValidTier(data.tier)
+        && isValidRating(data.rating)
+        && isValidConfidence(data.previousConfidence)
+        && data.intervalDaysAssigned is int && data.intervalDaysAssigned >= 1 && data.intervalDaysAssigned <= 365
+        && isValidDateKey(data.dateKey)
+        && data.studyMode is string && (data.studyMode == 'standard' || data.studyMode == 'low_energy')
+        && data.reviewedAt is timestamp;
+    }
+
+    function isValidSessionLog(data, userId) {
+      return data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid
+        && isValidDateKey(data.dateKey)
+        && data.mode is string && (data.mode == 'holiday' || data.mode == 'final_year')
+        && data.blockType is string
+        && (
+          data.blockType == 'active_recall' ||
+          data.blockType == 'deep_concept' ||
+          data.blockType == 'break' ||
+          data.blockType == 'hands_on_lab' ||
+          data.blockType == 'wrap_up' ||
+          data.blockType == 'low_energy'
+        )
+        && isValidTopicId(data.topicId)
+        && data.durationMinutes is int && data.durationMinutes >= 1 && data.durationMinutes <= 300
+        && data.countsAsSavedDay is bool
+        && data.notes is string && data.notes.size() <= 400
+        && data.completedAt is timestamp;
+    }
+
+    // ---------- User Settings ----------
+    match /users/{userId}/settings/{settingId} {
+      allow get: if isOwner(userId) && isValidId(settingId) && settingId == 'preferences';
+      allow list: if false;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(settingId)
+        && settingId == 'preferences'
+        && incoming().keys().hasAll([
+          'ownerId', 'activeMode', 'activeTopicId', 'tier2OverrideAcknowledged',
+          'starterPackLoaded', 'weeklyDeepDayTarget', 'weeklySavedDayTarget',
+          'createdAt', 'updatedAt'
+        ])
+        && incoming().keys().hasOnly([
+          'ownerId', 'activeMode', 'activeTopicId', 'tier2OverrideAcknowledged',
+          'starterPackLoaded', 'weeklyDeepDayTarget', 'weeklySavedDayTarget',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidUserSettings(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(settingId)
+        && settingId == 'preferences'
+        && isValidUserSettings(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'activeMode', 'weeklyDeepDayTarget', 'weeklySavedDayTarget', 'updatedAt'
+          ]) ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'activeTopicId', 'updatedAt'
+          ]) ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'tier2OverrideAcknowledged', 'updatedAt'
+          ]) ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'starterPackLoaded', 'updatedAt'
+          ])
+        );
+
+      allow delete: if false;
+    }
+
+    // ---------- Scenario Cards ----------
+    match /users/{userId}/cards/{cardId} {
+      allow get: if isOwner(userId) && isValidId(cardId);
+      allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(cardId)
+        && incoming().keys().hasAll([
+          'ownerId', 'topicId', 'tier', 'scenarioFront', 'conceptName',
+          'plainExplanation', 'interviewAngle', 'toolOrCommand',
+          'confidence', 'reviewCount', 'intervalDays', 'easeFactor',
+          'nextReviewAt', 'createdAt', 'updatedAt'
+        ])
+        && incoming().keys().hasOnly([
+          'ownerId', 'topicId', 'tier', 'scenarioFront', 'conceptName',
+          'plainExplanation', 'interviewAngle', 'toolOrCommand',
+          'confidence', 'reviewCount', 'intervalDays', 'easeFactor',
+          'lastReviewedAt', 'nextReviewAt', 'createdAt', 'updatedAt'
+        ])
+        && isValidScenarioCard(incoming(), userId)
+        && incoming().confidence == 0
+        && incoming().reviewCount == 0
+        && incoming().intervalDays == 0
+        && incoming().nextReviewAt >= request.time - duration.value(10, 'm')
+        && incoming().nextReviewAt <= request.time + duration.value(366, 'd')
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(cardId)
+        && isValidScenarioCard(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Edit card content
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'topicId', 'tier', 'scenarioFront', 'conceptName',
+            'plainExplanation', 'interviewAngle', 'toolOrCommand', 'updatedAt'
+          ]) ||
+          // Action: Record spaced repetition review
+          (
+            incoming().reviewCount == existing().reviewCount + 1
+            && incoming().lastReviewedAt == request.time
+            && incoming().nextReviewAt >= request.time - duration.value(10, 'm')
+            && incoming().nextReviewAt <= request.time + duration.value(366, 'd')
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'confidence', 'reviewCount', 'intervalDays', 'easeFactor',
+              'lastReviewedAt', 'nextReviewAt', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isVerifiedOwner(userId) && isValidId(cardId);
+    }
+
+    // ---------- Immutable Review Logs ----------
+    match /users/{userId}/reviewLogs/{logId} {
+      allow get: if isOwner(userId) && isValidId(logId);
+      allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(logId)
+        && incoming().keys().hasAll([
+          'ownerId', 'cardId', 'topicId', 'tier', 'rating',
+          'previousConfidence', 'intervalDaysAssigned', 'dateKey',
+          'studyMode', 'reviewedAt'
+        ])
+        && incoming().keys().hasOnly([
+          'ownerId', 'cardId', 'topicId', 'tier', 'rating',
+          'previousConfidence', 'intervalDaysAssigned', 'dateKey',
+          'studyMode', 'reviewedAt'
+        ])
+        && isValidReviewLog(incoming(), userId)
+        && incoming().reviewedAt == request.time
+        && existsAfter(/databases/$(database)/documents/users/$(userId)/cards/$(incoming().cardId));
+
+      allow update, delete: if false;
+    }
+
+    // ---------- Study Session Logs ----------
+    match /users/{userId}/sessionLogs/{sessionId} {
+      allow get: if isOwner(userId) && isValidId(sessionId);
+      allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(sessionId)
+        && incoming().keys().hasAll([
+          'ownerId', 'dateKey', 'mode', 'blockType', 'topicId',
+          'durationMinutes', 'countsAsSavedDay', 'notes', 'completedAt'
+        ])
+        && incoming().keys().hasOnly([
+          'ownerId', 'dateKey', 'mode', 'blockType', 'topicId',
+          'durationMinutes', 'countsAsSavedDay', 'notes', 'completedAt'
+        ])
+        && isValidSessionLog(incoming(), userId)
+        && incoming().completedAt == request.time;
+
+      allow update: if false;
+      allow delete: if isVerifiedOwner(userId) && isValidId(sessionId);
+    }
+  }
+}
